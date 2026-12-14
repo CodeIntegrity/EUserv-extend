@@ -11,15 +11,15 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v2
+      uses: actions/checkout@v7
 
     - name: Set up Python
-      uses: actions/setup-python@v2
+      uses: actions/setup-python@v7
       with:
         python-version: '3.x'  # 指定Python3.x
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v4
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
     - name: Run script
       env:
@@ -46,4 +46,5 @@ jobs:
         PUSH_TYPE: ${{ vars.PUSH_TYPE }}
         GOTIFY_URL: ${{ vars.GOTIFY_URL }}
         GOTIFY_TOKEN: ${{ secrets.GOTIFY_TOKEN }}
+        EUSERV_CA_BUNDLE: ${{ vars.EUSERV_CA_BUNDLE }}
       run: uv run --with-requirements requirements.txt python Github_Action.py

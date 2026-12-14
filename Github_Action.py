@@ -14,6 +14,12 @@ import json
 import time
 import base64
 import io
+import ssl
+import socket
+import tempfile
+import atexit
+import urllib.request
+import urllib.parse
 import imaplib
 import email
 from email.header import decode_header
@@ -82,6 +88,29 @@ GOTIFY_TOKEN = os.getenv('GOTIFY_TOKEN')
 # 代理设置（如果需要）
 ## PROXIES = {"http": "http://127.0.0.1:10808", "https": "http://127.0.0.1:10808"}
 
+# EUserv TLS 证书链自动补全配置
+EUSERV_HOST = "support.euserv.com"
+EUSERV_PORT = 443
+EUSERV_CA_BUNDLE = (os.getenv('EUSERV_CA_BUNDLE', '').strip() or None)
+AIA_MAX_DEPTH = 5
+AIA_FETCH_TIMEOUT = 15
+AIA_MAX_CERT_BYTES = 65536
+_EUSERV_RESOLVED_CA_BUNDLE = None
+_TEMP_CA_BUNDLE_PATHS = []
+
+
+def _cleanup_temp_ca_bundles():
+    """清理运行期间生成的临时合并 CA bundle 文件。"""
+    for path in _TEMP_CA_BUNDLE_PATHS:
+        try:
+            if path and os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_temp_ca_bundles)
+
 # 最大登录重试次数
 LOGIN_MAX_RETRY_COUNT = 10
 
@@ -124,6 +153,7 @@ def log(info: str):
         "[LLM OCR]": "🧩",
         "[Captcha Solver]": "🧩",
         "[AutoEUServerless]": "🌐",
+        "[TLS]": "🔒",
     }
     # 对每个关键字进行检查，并在找到时添加 emoji
     for key, emoji in emoji_map.items():
@@ -505,6 +535,189 @@ def get_pin(
         after_uid=after_uid,
     )
 
+# ========== EUserv TLS 证书链自动补全 ==========
+def _decode_pem_cert(pem_text: str) -> dict:
+    """使用标准库解析单个 PEM 证书元数据。"""
+    fd, path = tempfile.mkstemp(suffix=".pem")
+    try:
+        os.write(fd, pem_text.encode("ascii"))
+        os.close(fd)
+        fd = None
+        return ssl._ssl._test_decode_cert(path)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _fetch_pem_from_url(url: str, timeout: int = AIA_FETCH_TIMEOUT) -> str:
+    """从 AIA caIssuers HTTP(S) URL 下载证书并转换为 PEM 文本。"""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"不支持的 AIA 证书 URL: {url!r}")
+
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(AIA_MAX_CERT_BYTES + 1)
+
+    if len(data) > AIA_MAX_CERT_BYTES:
+        raise ValueError(f"AIA 证书响应超过大小限制 ({AIA_MAX_CERT_BYTES} bytes): {url}")
+
+    if b"-----BEGIN CERTIFICATE-----" in data:
+        return data.decode("utf-8", errors="strict").strip()
+    return ssl.DER_cert_to_PEM_cert(data).strip()
+
+
+def _is_missing_issuer_ssl_error(exc: Exception) -> bool:
+    """判断 SSL 校验失败是否源于缺失颁发者/中间证书。"""
+    verify_code = getattr(exc, "verify_code", None)
+    if verify_code in (2, 20):
+        return True
+    msg = str(exc).lower()
+    return (
+        "unable to get local issuer certificate" in msg
+        or "unable to get issuer certificate" in msg
+    )
+
+
+def _fetch_aia_intermediates(host: str, port: int = EUSERV_PORT, max_depth: int = AIA_MAX_DEPTH) -> list:
+    """读取服务端叶证书并沿 AIA caIssuers 逐级抓取非自签名中间证书。"""
+    unverified_ctx = ssl._create_unverified_context()
+    with socket.create_connection((host, port), timeout=AIA_FETCH_TIMEOUT) as raw_sock:
+        with unverified_ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+            leaf_der = tls_sock.getpeercert(binary_form=True)
+
+    leaf_pem = ssl.DER_cert_to_PEM_cert(leaf_der).strip()
+    current_info = _decode_pem_cert(leaf_pem)
+
+    intermediates = []
+    seen_urls = set()
+    seen_pems = set()
+
+    for _ in range(max_depth):
+        candidate_urls = [
+            u for u in current_info.get("caIssuers", ())
+            if isinstance(u, str)
+            and u.lower().startswith(("http://", "https://"))
+            and u not in seen_urls
+        ]
+        if not candidate_urls:
+            break
+
+        fetched_pem = None
+        fetched_info = None
+        for url in candidate_urls:
+            seen_urls.add(url)
+            try:
+                pem = _fetch_pem_from_url(url)
+                info = _decode_pem_cert(pem)
+                fetched_pem = pem
+                fetched_info = info
+                break
+            except Exception as exc:
+                log(f"[TLS] 获取 AIA 证书 {url} 失败: {exc}")
+
+        if not fetched_pem or not fetched_info:
+            break
+
+        # 安全约束：绝不将自签名根证书纳入动态补全集合，必须锚定到本地信任根证书
+        if fetched_info.get("subject") == fetched_info.get("issuer"):
+            break
+
+        if fetched_pem not in seen_pems:
+            seen_pems.add(fetched_pem)
+            intermediates.append(fetched_pem)
+        current_info = fetched_info
+
+    return intermediates
+
+
+def _verify_tls_with_bundle(host: str, port: int, cafile: str, extra_pems: list = None) -> None:
+    """使用指定基础 CA bundle 和可选中间证书执行严格 TLS 握手校验。"""
+    ctx = ssl.create_default_context(cafile=cafile)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+    if extra_pems:
+        ctx.load_verify_locations(cadata="\n".join(extra_pems))
+
+    with socket.create_connection((host, port), timeout=AIA_FETCH_TIMEOUT) as raw_sock:
+        with ctx.wrap_socket(raw_sock, server_hostname=host):
+            pass
+
+
+def _build_combined_ca_bundle(base_cafile: str, extra_pems: list) -> str:
+    """将基础 CA bundle 与补全的中间证书合并写入临时 PEM 文件。"""
+    with open(base_cafile, "r", encoding="utf-8") as f:
+        base_content = f.read()
+
+    combined = base_content.rstrip() + "\n" + "\n".join(extra_pems) + "\n"
+    fd, path = tempfile.mkstemp(prefix="euserv_ca_", suffix=".pem")
+    try:
+        os.write(fd, combined.encode("utf-8"))
+        os.close(fd)
+        fd = None
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
+
+    _TEMP_CA_BUNDLE_PATHS.append(path)
+    return path
+
+
+def resolve_euserv_ca_bundle(host: str = EUSERV_HOST, port: int = EUSERV_PORT) -> str:
+    """解析并返回用于 EUserv 会话的 CA bundle 路径，缺链时通过 AIA 自动补全。"""
+    global _EUSERV_RESOLVED_CA_BUNDLE
+
+    if EUSERV_CA_BUNDLE:
+        return EUSERV_CA_BUNDLE
+    if _EUSERV_RESOLVED_CA_BUNDLE:
+        return _EUSERV_RESOLVED_CA_BUNDLE
+
+    base_cafile = requests.certs.where()
+    try:
+        _verify_tls_with_bundle(host, port, base_cafile)
+        _EUSERV_RESOLVED_CA_BUNDLE = base_cafile
+        return base_cafile
+    except ssl.SSLCertVerificationError as exc:
+        if not _is_missing_issuer_ssl_error(exc):
+            raise
+
+        log(f"[TLS] 检测到 {host} 服务端缺失中间证书，正在通过 AIA 自动补全中间证书链...")
+        intermediates = _fetch_aia_intermediates(host, port)
+        if not intermediates:
+            raise
+
+        _verify_tls_with_bundle(host, port, base_cafile, extra_pems=intermediates)
+        combined_path = _build_combined_ca_bundle(base_cafile, intermediates)
+        _EUSERV_RESOLVED_CA_BUNDLE = combined_path
+        log(f"[TLS] 已通过 AIA 补全 {len(intermediates)} 张中间证书并通过严格根证书校验")
+        return combined_path
+
+
+def create_euserv_session() -> requests.Session:
+    """创建仅针对 EUserv 会话配置了严格 CA 链校验的 requests.Session。"""
+    session = requests.Session()
+    session.verify = resolve_euserv_ca_bundle()
+    return session
+
+
 # 登录函数
 @login_retry(max_retry=LOGIN_MAX_RETRY_COUNT)
 def login(username: str, password: str) -> (str, requests.session):
@@ -512,7 +725,7 @@ def login(username: str, password: str) -> (str, requests.session):
     headers = {"user-agent": user_agent, "origin": "https://www.euserv.com"}
     url = "https://support.euserv.com/index.iphp"
     captcha_image_url = "https://support.euserv.com/securimage_show.php"
-    session = requests.Session()
+    session = create_euserv_session()
 
     sess = session.get(url, headers=headers)
     sess_id = re.findall("PHPSESSID=(\\w{10,100});", str(sess.headers))[0]
